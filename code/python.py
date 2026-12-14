@@ -12,7 +12,7 @@ from java.lang import Boolean
 __id__ = "folder_control"
 __name__ = "Folder Control"
 __description__ = "Управление скрытием/отображением папок"
-__version__ = "2.8.4"
+__version__ = "2.8.5"
 __author__ = "@itNotMax - @MaxExteraPlugins"
 __icon__ = "MaxExteraPluginsStickers/14"
 __min_version__ = "12.10.6"
@@ -26,13 +26,25 @@ class GetDialogFiltersHook(MethodHook):
 
     def after_hooked_method(self, param):
         try:
+            if getattr(self.plugin, "_unloaded", False):
+                return
             original = param.getResult()
             if original is None or original.size() == 0:
                 return
 
-            hidden_ids = self.plugin.get_setting("hidden_folder_ids", [])
+            acc = self.plugin._get_current_account(param.thisObject)
+            hidden_ids = self.plugin._get_hidden_ids(acc)
             if not hidden_ids:
                 return
+
+            try:
+                frag = get_last_fragment()
+                if frag is not None:
+                    cls_name = str(frag.getClass().getSimpleName())
+                    if cls_name in ("FiltersSetupActivity", "FilterCreateActivity"):
+                        return
+            except Exception:
+                pass
 
             filtered = JavaArrayList()
             default_filter = None
@@ -187,12 +199,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -217,19 +244,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -252,30 +288,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -331,7 +371,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -394,25 +434,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -493,26 +515,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -526,7 +530,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -541,7 +546,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -556,11 +561,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -568,7 +574,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -580,7 +585,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -621,7 +629,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -678,10 +686,16 @@ class FolderControlPlugin(BasePlugin):
             self._author_helper.on_event(event_type)
 
     def on_plugin_unload(self):
+        self._unloaded = True
+        if hasattr(self, "_hidden_cache"):
+            self._hidden_cache.clear()
         if hasattr(self, "_author_helper"):
             self._author_helper.on_unload()
+        self._notify_all_accounts_filters_changed()
 
     def on_plugin_load(self):
+        self._unloaded = False
+        self._hidden_cache = {}
         self._author_helper = AuthorChannelHelper(self, icon_sticker="MaxExteraPluginsStickers/14")
         self._author_helper.on_load()
         try:
@@ -744,27 +758,85 @@ class FolderControlPlugin(BasePlugin):
         except Exception:
             pass
 
-    def _notify_filters_changed(self, delay=0):
+    def _get_current_account(self, mc=None):
+        if mc is not None:
+            try:
+                return int(mc.getCurrentAccount())
+            except Exception:
+                pass
+        try:
+            from org.telegram.messenger import UserConfig
+            return int(UserConfig.selectedAccount)
+        except Exception:
+            return 0
+
+    def _get_hidden_ids(self, account=None):
+        acc = self._get_current_account() if account is None else int(account)
+        cache = getattr(self, "_hidden_cache", None)
+        if cache is None:
+            self._hidden_cache = {}
+            cache = self._hidden_cache
+        if acc not in cache:
+            key = f"hidden_folder_ids_{acc}"
+            stored = self.get_setting(key, None)
+            if stored is None:
+                legacy = self.get_setting("hidden_folder_ids", None)
+                if isinstance(legacy, list) and legacy:
+                    stored = list(legacy)
+                    self.set_setting(key, stored)
+                else:
+                    stored = []
+            try:
+                cache[acc] = set(int(x) for x in stored)
+            except Exception:
+                cache[acc] = set()
+        return cache[acc]
+
+    def _set_hidden_ids(self, ids_set, account=None):
+        acc = self._get_current_account() if account is None else int(account)
+        if not hasattr(self, "_hidden_cache"):
+            self._hidden_cache = {}
+        cleaned = set(int(x) for x in ids_set)
+        self._hidden_cache[acc] = cleaned
+        self.set_setting(f"hidden_folder_ids_{acc}", sorted(cleaned))
+
+    def _notify_filters_changed(self, delay=0, account=None):
         def do_notify():
             try:
                 from org.telegram.messenger import NotificationCenter, UserConfig
-                nc = NotificationCenter.getInstance(UserConfig.selectedAccount)
+                acc = int(UserConfig.selectedAccount) if account is None else int(account)
+                nc = NotificationCenter.getInstance(acc)
                 nc.postNotificationName(NotificationCenter.dialogFiltersUpdated)
             except Exception:
                 pass
         run_on_ui_thread(do_notify, delay=delay)
 
-    def _on_folder_toggle(self, folder_id):
+    def _notify_all_accounts_filters_changed(self):
+        def do_notify():
+            try:
+                from org.telegram.messenger import NotificationCenter, UserConfig
+                for acc in range(UserConfig.MAX_ACCOUNT_COUNT):
+                    try:
+                        if UserConfig.getInstance(acc).isClientActivated():
+                            NotificationCenter.getInstance(acc).postNotificationName(
+                                NotificationCenter.dialogFiltersUpdated
+                            )
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        run_on_ui_thread(do_notify)
+
+    def _on_folder_toggle(self, folder_id, account=None):
         def handler(new_value):
-            hidden_ids = list(self.get_setting("hidden_folder_ids", []))
+            acc = self._get_current_account() if account is None else int(account)
+            hidden_ids = set(self._get_hidden_ids(acc))
             if new_value:
-                while folder_id in hidden_ids:
-                    hidden_ids.remove(folder_id)
+                hidden_ids.discard(int(folder_id))
             else:
-                if folder_id not in hidden_ids:
-                    hidden_ids.append(folder_id)
-            self.set_setting("hidden_folder_ids", hidden_ids)
-            self._notify_filters_changed()
+                hidden_ids.add(int(folder_id))
+            self._set_hidden_ids(hidden_ids, acc)
+            self._notify_filters_changed(account=acc)
         return handler
 
     def _on_customization_change(self, _):
@@ -792,18 +864,19 @@ class FolderControlPlugin(BasePlugin):
 
         items.append(Header(text="Папки"))
 
+        acc = self._get_current_account()
         filters = self._get_all_filters()
-        hidden_ids = self.get_setting("hidden_folder_ids", [])
+        hidden_ids = self._get_hidden_ids(acc)
 
         for f in filters:
             folder_id = f.id
             folder_name = self._get_filter_name(f)
             is_visible = folder_id not in hidden_ids
             items.append(Switch(
-                key=f"folder_visible_{folder_id}",
+                key=f"folder_visible_{acc}_{folder_id}",
                 text=folder_name,
                 default=is_visible,
-                on_change=self._on_folder_toggle(folder_id),
+                on_change=self._on_folder_toggle(folder_id, acc),
             ))
 
         items.append(Divider())
@@ -824,11 +897,5 @@ class FolderControlPlugin(BasePlugin):
             subtext="Укажите HEX в формате #RRGGBB или #RRGGBBAA (например: #FF5733 или #FF573380). \nПусто = стандартный",
             on_change=self._on_customization_change,
         ))
-
-        if hasattr(self, "_author_helper"):
-
-
-            return self._author_helper.prepend_settings(items)
-
 
         return items

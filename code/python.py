@@ -3,7 +3,7 @@ from typing import Any, List
 from base_plugin import BasePlugin, MethodHook
 from hook_utils import find_class, get_private_field
 from client_utils import get_messages_controller, get_last_fragment
-from android_utils import run_on_ui_thread
+from android_utils import run_on_ui_thread, OnClickListener
 from ui.settings import Header, Switch, Text, Divider, Input
 
 from java.util import ArrayList as JavaArrayList
@@ -12,12 +12,274 @@ from java.lang import Boolean
 __id__ = "folder_control"
 __name__ = "Folder Control"
 __description__ = "Управление скрытием/отображением папок"
-__version__ = "2.8.5"
+__version__ = "2.9.0"
 __author__ = "@itNotMax - @MaxExteraPlugins"
 __icon__ = "MaxExteraPluginsStickers/14"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.3"
+
+
+# ============================================================
+# Material Design 3 (M3 / Material You) Python UI Helpers
+# Pure Python bit-shifting (Chaquopy-safe: no Color.red/rgb)
+# ============================================================
+
+def _to_jint(c):
+    c = int(c) & 0xFFFFFFFF
+    return c - 0x100000000 if c >= 0x80000000 else c
+
+
+def _m3_blend(c1, c2, ratio):
+    c1 = int(c1) & 0xFFFFFFFF
+    c2 = int(c2) & 0xFFFFFFFF
+    inv = 1.0 - float(ratio)
+    r1, g1, b1 = (c1 >> 16) & 0xFF, (c1 >> 8) & 0xFF, c1 & 0xFF
+    r2, g2, b2 = (c2 >> 16) & 0xFF, (c2 >> 8) & 0xFF, c2 & 0xFF
+    r = max(0, min(255, int(r1 * inv + r2 * ratio)))
+    g = max(0, min(255, int(g1 * inv + g2 * ratio)))
+    b = max(0, min(255, int(b1 * inv + b2 * ratio)))
+    return 0xFF000000 | (r << 16) | (g << 8) | b
+
+
+def _m3_with_alpha(c, alpha_byte):
+    return _to_jint((int(c) & 0x00FFFFFF) | ((int(alpha_byte) & 0xFF) << 24))
+
+
+def _m3_color_to_hex(c, include_alpha=False):
+    val = int(c) & 0xFFFFFFFF
+    r = (val >> 16) & 0xFF
+    g = (val >> 8) & 0xFF
+    b = val & 0xFF
+    if include_alpha:
+        a = (val >> 24) & 0xFF
+        return f"#{r:02X}{g:02X}{b:02X}{a:02X}"
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _m3_parse_hex(hex_str):
+    if not hex_str:
+        return None
+    h = str(hex_str).strip()
+    if not h.startswith("#"):
+        return None
+    body = h[1:]
+    try:
+        if len(body) == 6:
+            rgb = int(body, 16) & 0xFFFFFF
+            return _to_jint(0xFF000000 | rgb)
+        if len(body) == 8:
+            rgb = int(body[:6], 16) & 0xFFFFFF
+            a = int(body[6:8], 16) & 0xFF
+            return _to_jint((a << 24) | rgb)
+    except Exception:
+        return None
+    return None
+
+
+def _m3_haptic(view):
+    try:
+        from android.view import HapticFeedbackConstants
+        if view is not None:
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    except Exception:
+        pass
+
+
+def _m3_nav_bottom():
+    try:
+        from org.telegram.messenger import AndroidUtilities
+        return max(0, int(AndroidUtilities.navigationBarHeight))
+    except Exception:
+        return 0
+
+
+class _M3Palette:
+    @staticmethod
+    def _sys_color(ctx, name, fallback):
+        try:
+            from android.os import Build
+            if ctx is not None and int(Build.VERSION.SDK_INT) >= 31:
+                res_id = ctx.getResources().getIdentifier(name, "color", "android")
+                if res_id != 0:
+                    return int(ctx.getColor(res_id)) & 0xFFFFFFFF
+        except Exception:
+            pass
+        return fallback
+
+    @classmethod
+    def resolve(cls, ctx=None):
+        is_dark = False
+        try:
+            from org.telegram.ui.ActionBar import Theme
+            is_dark = bool(Theme.isCurrentThemeDark())
+        except Exception:
+            pass
+        if ctx is None:
+            try:
+                from org.telegram.messenger import ApplicationLoader
+                ctx = ApplicationLoader.applicationContext
+            except Exception:
+                ctx = None
+        return cls(ctx, is_dark)
+
+    def __init__(self, ctx, is_dark):
+        self.dark = is_dark
+        sc = self._sys_color
+        if is_dark:
+            n900 = sc(ctx, "system_neutral1_900", 0xFF191C20)
+            n800 = sc(ctx, "system_neutral1_800", 0xFF2E3135)
+            n1000 = sc(ctx, "system_neutral1_1000", 0xFF0C0E12)
+            n100 = sc(ctx, "system_neutral1_100", 0xFFE2E2E9)
+            nv200 = sc(ctx, "system_neutral2_200", 0xFFC4C6D0)
+            nv400 = sc(ctx, "system_neutral2_400", 0xFF8E9099)
+            nv700 = sc(ctx, "system_neutral2_700", 0xFF44474F)
+
+            self.surface = _to_jint(_m3_blend(n900, n1000, 0.55))
+            self.surface_container_low = _to_jint(_m3_blend(n900, n1000, 0.25))
+            self.surface_container = _to_jint(n900)
+            self.surface_container_high = _to_jint(_m3_blend(n900, n800, 0.45))
+            self.surface_container_highest = _to_jint(_m3_blend(n900, n800, 0.85))
+
+            self.primary = _to_jint(sc(ctx, "system_accent1_200", 0xFFB0C6FF))
+            self.on_primary = _to_jint(sc(ctx, "system_accent1_800", 0xFF002D6E))
+            self.primary_container = _to_jint(sc(ctx, "system_accent1_700", 0xFF28437F))
+            self.on_primary_container = _to_jint(sc(ctx, "system_accent1_100", 0xFFD9E2FF))
+
+            self.secondary_container = _to_jint(sc(ctx, "system_accent2_700", 0xFF3E4759))
+            self.on_secondary_container = _to_jint(sc(ctx, "system_accent2_100", 0xFFDAE2F9))
+
+            self.error_container = _to_jint(0xFF5C1A1B)
+            self.on_error_container = _to_jint(0xFFFFDAD6)
+
+            self.on_surface = _to_jint(n100)
+            self.on_surface_variant = _to_jint(nv200)
+            self.outline = _to_jint(nv400)
+            self.outline_variant = _to_jint(nv700)
+        else:
+            n10 = sc(ctx, "system_neutral1_10", 0xFFFBFBFF)
+            n50 = sc(ctx, "system_neutral1_50", 0xFFF0F1F8)
+            n100 = sc(ctx, "system_neutral1_100", 0xFFE3E5EE)
+            n900 = sc(ctx, "system_neutral1_900", 0xFF1A1B20)
+            nv700 = sc(ctx, "system_neutral2_700", 0xFF45464F)
+            nv500 = sc(ctx, "system_neutral2_500", 0xFF757780)
+            nv200 = sc(ctx, "system_neutral2_200", 0xFFC5C6D0)
+
+            self.surface = _to_jint(_m3_blend(n10, n50, 0.25))
+            self.surface_container_low = _to_jint(_m3_blend(n10, n50, 0.55))
+            self.surface_container = _to_jint(n50)
+            self.surface_container_high = _to_jint(_m3_blend(n50, n100, 0.50))
+            self.surface_container_highest = _to_jint(n100)
+
+            self.primary = _to_jint(sc(ctx, "system_accent1_600", 0xFF3E5AA9))
+            self.on_primary = _to_jint(0xFFFDFDFF)
+            self.primary_container = _to_jint(sc(ctx, "system_accent1_100", 0xFFD9E2FF))
+            self.on_primary_container = _to_jint(sc(ctx, "system_accent1_900", 0xFF001945))
+
+            self.secondary_container = _to_jint(sc(ctx, "system_accent2_100", 0xFFDAE2F9))
+            self.on_secondary_container = _to_jint(sc(ctx, "system_accent2_900", 0xFF131C2B))
+
+            self.error_container = _to_jint(0xFFFCE4E4)
+            self.on_error_container = _to_jint(0xFF8C1D18)
+
+            self.on_surface = _to_jint(n900)
+            self.on_surface_variant = _to_jint(nv700)
+            self.outline = _to_jint(nv500)
+            self.outline_variant = _to_jint(nv200)
+
+
+def _m3_shape(bg_color, top_r_dp, bot_r_dp, stroke_color=0):
+    from android.graphics.drawable import GradientDrawable
+    from org.telegram.messenger import AndroidUtilities
+    dp = AndroidUtilities.dp
+    gd = GradientDrawable()
+    gd.setColor(_to_jint(bg_color))
+    t_r = float(dp(top_r_dp))
+    b_r = float(dp(bot_r_dp))
+    if top_r_dp == bot_r_dp:
+        gd.setCornerRadius(t_r)
+    else:
+        gd.setCornerRadii([t_r, t_r, t_r, t_r, b_r, b_r, b_r, b_r])
+    if stroke_color:
+        gd.setStroke(dp(1), _to_jint(stroke_color))
+    return gd
+
+
+def _m3_ripple(bg_color, ripple_color, top_r_dp, bot_r_dp, stroke_color=0):
+    from android.graphics.drawable import GradientDrawable, RippleDrawable
+    from android.content.res import ColorStateList
+    from org.telegram.messenger import AndroidUtilities
+    dp = AndroidUtilities.dp
+    t_r = float(dp(top_r_dp))
+    b_r = float(dp(bot_r_dp))
+
+    content = _m3_shape(bg_color, top_r_dp, bot_r_dp, stroke_color)
+
+    mask = GradientDrawable()
+    mask.setColor(_to_jint(0xFFFFFFFF))
+    if top_r_dp == bot_r_dp:
+        mask.setCornerRadius(t_r)
+    else:
+        mask.setCornerRadii([t_r, t_r, t_r, t_r, b_r, b_r, b_r, b_r])
+
+    return RippleDrawable(ColorStateList.valueOf(_to_jint(ripple_color)), content, mask)
+
+
+def _m3_switch_view(ctx, pal, checked):
+    from android.widget import FrameLayout
+    from android.view import View, Gravity
+    from org.telegram.messenger import AndroidUtilities
+    dp = AndroidUtilities.dp
+    track = FrameLayout(ctx)
+    track.setLayoutParams(FrameLayout.LayoutParams(dp(48), dp(28)))
+    track_bg = pal.primary if checked else pal.surface_container_highest
+    track_stroke = 0 if checked else pal.outline
+    track.setBackground(_m3_shape(track_bg, 999, 999, track_stroke))
+
+    thumb = View(ctx)
+    thumb_sz = dp(20 if checked else 14)
+    thumb_lp = FrameLayout.LayoutParams(thumb_sz, thumb_sz)
+    thumb_lp.gravity = Gravity.CENTER_VERTICAL | (Gravity.RIGHT if checked else Gravity.LEFT)
+    if checked:
+        thumb_lp.rightMargin = dp(4)
+    else:
+        thumb_lp.leftMargin = dp(7)
+    thumb.setBackground(_m3_shape(pal.on_primary if checked else pal.outline, 999, 999, 0))
+    track.addView(thumb, thumb_lp)
+    return track
+
+
+def _m3_make_input(ctx, pal, hint_text):
+    from android.widget import EditText
+    from org.telegram.messenger import AndroidUtilities
+    dp = AndroidUtilities.dp
+    et = EditText(ctx)
+    et.setHint(hint_text)
+    et.setSingleLine(True)
+    et.setTextSize(15.0)
+    et.setTextColor(pal.on_surface)
+    et.setHintTextColor(pal.on_surface_variant)
+    et.setBackground(_m3_shape(pal.surface_container_high, 12, 12, pal.outline_variant))
+    et.setPadding(dp(14), dp(12), dp(14), dp(12))
+    return et
+
+
+def _m3_make_pill_button(ctx, text, bg_color, fg_color, ripple_color, stroke_color=0, text_size=15.0):
+    from android.widget import TextView
+    from android.view import Gravity
+    from org.telegram.messenger import AndroidUtilities
+    btn = TextView(ctx)
+    btn.setText(text)
+    btn.setAllCaps(False)
+    btn.setGravity(Gravity.CENTER)
+    btn.setTextSize(float(text_size))
+    btn.setTypeface(AndroidUtilities.bold())
+    btn.setTextColor(_to_jint(fg_color))
+    btn.setBackground(_m3_ripple(bg_color, ripple_color, 999, 999, stroke_color))
+    btn.setElevation(0.0)
+    btn.setClickable(True)
+    btn.setFocusable(True)
+    return btn
 
 
 class GetDialogFiltersHook(MethodHook):
@@ -94,14 +356,16 @@ class FinishAddingTabsHook(MethodHook):
 
                 color = None
                 if panel_color_hex:
-                    try:
-                        from android.graphics import Color
-                        h = panel_color_hex.strip()
-                        if h.startswith("#") and len(h) == 9:
-                            h = "#" + h[7:9] + h[1:7]
-                        color = Color.parseColor(h)
-                    except Exception:
-                        pass
+                    color = _m3_parse_hex(panel_color_hex)
+                    if color is None:
+                        try:
+                            from android.graphics import Color
+                            h = panel_color_hex.strip()
+                            if h.startswith("#") and len(h) == 9:
+                                h = "#" + h[7:9] + h[1:7]
+                            color = Color.parseColor(h)
+                        except Exception:
+                            pass
 
                 if color is None:
                     try:
@@ -573,14 +837,14 @@ class AuthorChannelHelper:
             from android.widget import LinearLayout, TextView, ImageView
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
-            from org.telegram.ui.ActionBar import Theme
 
             dp = AndroidUtilities.dp
+            pal = _M3Palette.resolve(act)
 
             layout = LinearLayout(act)
             layout.setOrientation(LinearLayout.VERTICAL)
             layout.setGravity(Gravity.CENTER_HORIZONTAL)
-            layout.setPadding(dp(24), dp(20), dp(24), dp(10))
+            layout.setPadding(dp(20), dp(18), dp(20), dp(10))
 
             sticker_drawable = None
             if self.icon_sticker:
@@ -588,40 +852,47 @@ class AuthorChannelHelper:
                     import client_utils as _cu
                     _csd_fn = getattr(_cu, "create_sticker_drawable", None)
                     if callable(_csd_fn):
-                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(112), dp(112))
                 except Exception:
                     pass
 
             if sticker_drawable is not None:
                 iv = ImageView(act)
                 iv.setImageDrawable(sticker_drawable)
-                lp_iv = LinearLayout.LayoutParams(dp(120), dp(120))
+                lp_iv = LinearLayout.LayoutParams(dp(112), dp(112))
                 lp_iv.gravity = Gravity.CENTER_HORIZONTAL
-                lp_iv.bottomMargin = dp(14)
+                lp_iv.bottomMargin = dp(12)
                 layout.addView(iv, lp_iv)
+
+            card = LinearLayout(act)
+            card.setOrientation(LinearLayout.VERTICAL)
+            card.setGravity(Gravity.CENTER_HORIZONTAL)
+            card.setBackground(_m3_shape(pal.surface_container_high, 20, 20, 0))
+            card.setElevation(0.0)
+            card.setPadding(dp(18), dp(16), dp(18), dp(16))
 
             if title_text:
                 tt = TextView(act)
                 tt.setText(title_text)
                 tt.setTextSize(19.0)
                 tt.setTypeface(AndroidUtilities.bold())
-                tt.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                tt.setTextColor(pal.on_surface)
                 tt.setGravity(Gravity.CENTER_HORIZONTAL)
                 lp_t = LinearLayout.LayoutParams(-1, -2)
                 lp_t.bottomMargin = dp(8)
-                layout.addView(tt, lp_t)
+                card.addView(tt, lp_t)
 
             if message_text:
                 mt = TextView(act)
                 mt.setText(message_text)
-                mt.setTextSize(15.0)
-                mt.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                mt.setTextSize(14.5)
+                mt.setTextColor(pal.on_surface_variant)
                 mt.setLineSpacing(float(dp(3)), 1.0)
                 mt.setGravity(Gravity.CENTER_HORIZONTAL)
                 lp_m = LinearLayout.LayoutParams(-1, -2)
-                mt.setLayoutParams(lp_m)
-                layout.addView(mt)
+                card.addView(mt, lp_m)
 
+            layout.addView(card, LinearLayout.LayoutParams(-1, -2))
             return layout
         except Exception:
             return None
@@ -638,6 +909,156 @@ class AuthorChannelHelper:
 
                 links = self._get_links()
                 url = links.get("channel_url", "https://t.me/MaxExteraPlugins")
+
+                try:
+                    from android.widget import LinearLayout, TextView, ImageView
+                    from android.view import View, Gravity
+                    from org.telegram.messenger import AndroidUtilities
+                    from org.telegram.ui.ActionBar import BottomSheet
+
+                    dp = AndroidUtilities.dp
+                    pal = _M3Palette.resolve(act)
+                    nav_bottom = _m3_nav_bottom()
+
+                    sheet = BottomSheet(act, False)
+                    sheet.setApplyBottomPadding(False)
+                    try:
+                        sheet.setBackgroundColor(pal.surface_container_low)
+                    except Exception:
+                        pass
+                    try:
+                        sheet.fixNavigationBar(pal.surface_container_low)
+                    except Exception:
+                        pass
+
+                    root = LinearLayout(act)
+                    root.setOrientation(LinearLayout.VERTICAL)
+                    root.setGravity(Gravity.CENTER_HORIZONTAL)
+                    root.setBackground(_m3_shape(pal.surface_container_low, 28, 0, 0))
+                    root.setElevation(0.0)
+                    root.setPadding(dp(20), dp(10), dp(20), dp(20) + nav_bottom)
+
+                    handle = View(act)
+                    handle.setBackground(_m3_shape(_m3_with_alpha(pal.outline, 0x66), 999, 999, 0))
+                    h_lp = LinearLayout.LayoutParams(dp(36), dp(4))
+                    h_lp.gravity = Gravity.CENTER_HORIZONTAL
+                    h_lp.bottomMargin = dp(12)
+                    root.addView(handle, h_lp)
+
+                    sticker_drawable = None
+                    if self.icon_sticker:
+                        try:
+                            import client_utils as _cu
+                            _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                            if callable(_csd_fn):
+                                sticker_drawable = _csd_fn(self.icon_sticker, dp(108), dp(108))
+                        except Exception:
+                            pass
+
+                    if sticker_drawable is not None:
+                        iv = ImageView(act)
+                        iv.setImageDrawable(sticker_drawable)
+                        lp_iv = LinearLayout.LayoutParams(dp(108), dp(108))
+                        lp_iv.gravity = Gravity.CENTER_HORIZONTAL
+                        lp_iv.bottomMargin = dp(12)
+                        root.addView(iv, lp_iv)
+
+                    card = LinearLayout(act)
+                    card.setOrientation(LinearLayout.VERTICAL)
+                    card.setGravity(Gravity.CENTER_HORIZONTAL)
+                    card.setBackground(_m3_shape(pal.surface_container_high, 20, 20, 0))
+                    card.setElevation(0.0)
+                    card.setPadding(dp(18), dp(16), dp(18), dp(16))
+
+                    tt = TextView(act)
+                    tt.setText(self.tr("install_card_title"))
+                    tt.setTextSize(19.0)
+                    tt.setTypeface(AndroidUtilities.bold())
+                    tt.setTextColor(pal.on_surface)
+                    tt.setGravity(Gravity.CENTER_HORIZONTAL)
+                    lp_t = LinearLayout.LayoutParams(-1, -2)
+                    lp_t.bottomMargin = dp(8)
+                    card.addView(tt, lp_t)
+
+                    mt = TextView(act)
+                    mt.setText(self.tr("install_card_msg"))
+                    mt.setTextSize(14.5)
+                    mt.setTextColor(pal.on_surface_variant)
+                    mt.setLineSpacing(float(dp(3)), 1.0)
+                    mt.setGravity(Gravity.CENTER_HORIZONTAL)
+                    card.addView(mt, LinearLayout.LayoutParams(-1, -2))
+
+                    card_lp = LinearLayout.LayoutParams(-1, -2)
+                    card_lp.bottomMargin = dp(14)
+                    root.addView(card, card_lp)
+
+                    btn_open = _m3_make_pill_button(
+                        act,
+                        self.tr("open_channel_btn"),
+                        pal.primary,
+                        pal.on_primary,
+                        _m3_with_alpha(pal.on_primary, 0x33),
+                        0,
+                        15.0,
+                    )
+
+                    def _on_open_click(v):
+                        _m3_haptic(v)
+                        self._dismiss_active_dialog()
+                        self.plugin.set_setting("last_prompted_version", current_ver)
+                        self._open_url(url, v)
+
+                    btn_open.setOnClickListener(OnClickListener(_on_open_click))
+                    lp_open = LinearLayout.LayoutParams(-1, dp(48))
+                    lp_open.bottomMargin = dp(8)
+                    root.addView(btn_open, lp_open)
+
+                    btn_later = _m3_make_pill_button(
+                        act,
+                        self.tr("remind_later_btn"),
+                        pal.secondary_container,
+                        pal.on_secondary_container,
+                        _m3_with_alpha(pal.on_secondary_container, 0x22),
+                        0,
+                        14.0,
+                    )
+
+                    def _on_later_click(v):
+                        _m3_haptic(v)
+                        self._dismiss_active_dialog()
+                        self.plugin.set_setting("last_prompted_version", current_ver)
+
+                    btn_later.setOnClickListener(OnClickListener(_on_later_click))
+                    lp_later = LinearLayout.LayoutParams(-1, dp(44))
+                    lp_later.bottomMargin = dp(8)
+                    root.addView(btn_later, lp_later)
+
+                    btn_never = _m3_make_pill_button(
+                        act,
+                        self.tr("never_show_btn"),
+                        pal.surface_container_high,
+                        pal.on_surface_variant,
+                        _m3_with_alpha(pal.on_surface, 0x1A),
+                        pal.outline_variant,
+                        13.5,
+                    )
+
+                    def _on_never_click(v):
+                        _m3_haptic(v)
+                        self._dismiss_active_dialog()
+                        self.plugin.set_setting("never_show_sub_prompt", True)
+                        self.plugin.set_setting("last_prompted_version", current_ver)
+
+                    btn_never.setOnClickListener(OnClickListener(_on_never_click))
+                    root.addView(btn_never, LinearLayout.LayoutParams(-1, dp(42)))
+
+                    sheet.setCustomView(root)
+                    sheet.show()
+                    self._active_dialog = sheet
+                    self.plugin.set_setting("last_prompted_version", current_ver)
+                    return
+                except Exception:
+                    pass
 
                 from ui.alert import AlertDialogBuilder
                 b = AlertDialogBuilder(act)
@@ -851,10 +1272,472 @@ class FolderControlPlugin(BasePlugin):
             return self._author_helper.prepend_settings(items)
         return items
 
+    def _open_m3_manager_sheet(self, view=None):
+        def _show():
+            try:
+                from android.widget import (
+                    FrameLayout,
+                    HorizontalScrollView,
+                    LinearLayout,
+                    ScrollView,
+                    TextView,
+                )
+                from android.view import View, Gravity
+                from org.telegram.messenger import AndroidUtilities
+                from org.telegram.ui.ActionBar import BottomSheet, Theme
+                from ui.bulletin import BulletinHelper
+
+                frag = get_last_fragment()
+                act = view.getContext() if view is not None else None
+                if frag is not None and frag.getParentActivity() is not None:
+                    act = frag.getParentActivity()
+                if act is None:
+                    return
+
+                dp = AndroidUtilities.dp
+                pal = _M3Palette.resolve(act)
+                nav_bottom = _m3_nav_bottom()
+                acc = self._get_current_account()
+                filters = self._get_all_filters()
+                hidden_ids = set(self._get_hidden_ids(acc))
+
+                sheet = BottomSheet(act, False)
+                sheet.setApplyBottomPadding(False)
+                try:
+                    sheet.setBackgroundColor(pal.surface_container_low)
+                except Exception:
+                    pass
+                try:
+                    sheet.fixNavigationBar(pal.surface_container_low)
+                except Exception:
+                    pass
+
+                scroll = ScrollView(act)
+                scroll.setFillViewport(True)
+                scroll.setBackground(_m3_shape(pal.surface_container_low, 28, 0, 0))
+                scroll.setElevation(0.0)
+
+                lay = LinearLayout(act)
+                lay.setOrientation(LinearLayout.VERTICAL)
+                lay.setPadding(dp(20), dp(10), dp(20), dp(20) + nav_bottom)
+                scroll.addView(lay, FrameLayout.LayoutParams(-1, -2))
+
+                handle = View(act)
+                handle.setBackground(_m3_shape(_m3_with_alpha(pal.outline, 0x66), 999, 999, 0))
+                h_lp = LinearLayout.LayoutParams(dp(36), dp(4))
+                h_lp.gravity = Gravity.CENTER_HORIZONTAL
+                h_lp.bottomMargin = dp(12)
+                lay.addView(handle, h_lp)
+
+                title_tv = TextView(act)
+                title_tv.setText("Folder Control")
+                title_tv.setTextColor(pal.on_surface)
+                title_tv.setTextSize(22.0)
+                title_tv.setTypeface(AndroidUtilities.bold())
+                lay.addView(title_tv)
+
+                subtitle_tv = TextView(act)
+                subtitle_tv.setTextColor(pal.on_surface_variant)
+                subtitle_tv.setTextSize(13.5)
+                subtitle_tv.setPadding(0, dp(3), 0, dp(14))
+                lay.addView(subtitle_tv)
+
+                def _update_counter():
+                    total = len(filters)
+                    visible_cnt = sum(1 for f in filters if int(f.id) not in hidden_ids)
+                    subtitle_tv.setText(f"Показано {visible_cnt} из {total} папок")
+
+                _update_counter()
+
+                # ---- Card 1: Folders visibility ----
+                folders_card = LinearLayout(act)
+                folders_card.setOrientation(LinearLayout.VERTICAL)
+                folders_card.setBackground(_m3_shape(pal.surface_container_high, 20, 20, 0))
+                folders_card.setElevation(0.0)
+                folders_card.setPadding(dp(16), dp(14), dp(16), dp(14))
+
+                fc_hdr = TextView(act)
+                fc_hdr.setText("Видимость папок")
+                fc_hdr.setTextColor(pal.on_surface)
+                fc_hdr.setTextSize(16.0)
+                fc_hdr.setTypeface(AndroidUtilities.bold())
+                fc_hdr.setPadding(0, 0, 0, dp(10))
+                folders_card.addView(fc_hdr)
+
+                quick_row = LinearLayout(act)
+                quick_row.setOrientation(LinearLayout.HORIZONTAL)
+                qr_lp = LinearLayout.LayoutParams(-1, -2)
+                qr_lp.bottomMargin = dp(10)
+                folders_card.addView(quick_row, qr_lp)
+
+                switch_holders = {}
+
+                def _refresh_switches():
+                    for fid_k, holder in switch_holders.items():
+                        holder.removeAllViews()
+                        holder.addView(_m3_switch_view(act, pal, fid_k not in hidden_ids))
+                    _update_counter()
+
+                btn_show_all = _m3_make_pill_button(
+                    act,
+                    "Показать все",
+                    pal.primary_container,
+                    pal.on_primary_container,
+                    _m3_with_alpha(pal.on_primary_container, 0x22),
+                    0,
+                    13.0,
+                )
+                btn_show_all.setPadding(dp(14), 0, dp(14), 0)
+
+                def _on_show_all(v):
+                    _m3_haptic(v)
+                    hidden_ids.clear()
+                    for f in filters:
+                        self.set_setting(f"folder_visible_{acc}_{int(f.id)}", True)
+                    self._set_hidden_ids(hidden_ids, acc)
+                    self._notify_filters_changed(account=acc)
+                    _refresh_switches()
+
+                btn_show_all.setOnClickListener(OnClickListener(_on_show_all))
+                lp_sa = LinearLayout.LayoutParams(0, dp(36), 1.0)
+                lp_sa.rightMargin = dp(8)
+                quick_row.addView(btn_show_all, lp_sa)
+
+                btn_only_default = _m3_make_pill_button(
+                    act,
+                    "Только основная",
+                    pal.secondary_container,
+                    pal.on_secondary_container,
+                    _m3_with_alpha(pal.on_secondary_container, 0x22),
+                    0,
+                    13.0,
+                )
+                btn_only_default.setPadding(dp(14), 0, dp(14), 0)
+
+                def _on_only_default(v):
+                    _m3_haptic(v)
+                    hidden_ids.clear()
+                    for f in filters:
+                        is_def = False
+                        try:
+                            is_def = bool(f.isDefault())
+                        except Exception:
+                            pass
+                        fid = int(f.id)
+                        if not is_def:
+                            hidden_ids.add(fid)
+                        self.set_setting(f"folder_visible_{acc}_{fid}", is_def)
+                    self._set_hidden_ids(hidden_ids, acc)
+                    self._notify_filters_changed(account=acc)
+                    _refresh_switches()
+
+                btn_only_default.setOnClickListener(OnClickListener(_on_only_default))
+                quick_row.addView(btn_only_default, LinearLayout.LayoutParams(0, dp(36), 1.0))
+
+                if not filters:
+                    empty_tv = TextView(act)
+                    empty_tv.setText("Папки не найдены")
+                    empty_tv.setTextColor(pal.on_surface_variant)
+                    empty_tv.setTextSize(14.0)
+                    empty_tv.setPadding(0, dp(4), 0, dp(4))
+                    folders_card.addView(empty_tv)
+                else:
+                    for idx, f in enumerate(filters):
+                        fid = int(f.id)
+                        fname = str(self._get_filter_name(f))
+                        is_vis = fid not in hidden_ids
+
+                        row = LinearLayout(act)
+                        row.setOrientation(LinearLayout.HORIZONTAL)
+                        row.setGravity(Gravity.CENTER_VERTICAL)
+                        row.setBackground(
+                            _m3_ripple(
+                                pal.surface_container,
+                                _m3_with_alpha(pal.on_surface, 0x1A),
+                                16,
+                                16,
+                                0,
+                            )
+                        )
+                        row.setPadding(dp(14), dp(10), dp(12), dp(10))
+                        row.setClickable(True)
+                        row.setFocusable(True)
+
+                        name_tv = TextView(act)
+                        name_tv.setText(fname)
+                        name_tv.setTextColor(pal.on_surface)
+                        name_tv.setTextSize(15.0)
+                        row.addView(name_tv, LinearLayout.LayoutParams(0, -2, 1.0))
+
+                        sw_holder = FrameLayout(act)
+                        sw_holder.addView(_m3_switch_view(act, pal, is_vis))
+                        switch_holders[fid] = sw_holder
+                        row.addView(sw_holder, LinearLayout.LayoutParams(-2, -2))
+
+                        def _make_toggle(target_fid, target_holder):
+                            def _on_row_click(v):
+                                _m3_haptic(v)
+                                if target_fid in hidden_ids:
+                                    hidden_ids.discard(target_fid)
+                                    now_vis = True
+                                else:
+                                    hidden_ids.add(target_fid)
+                                    now_vis = False
+                                self.set_setting(f"folder_visible_{acc}_{target_fid}", now_vis)
+                                self._set_hidden_ids(hidden_ids, acc)
+                                self._notify_filters_changed(account=acc)
+                                target_holder.removeAllViews()
+                                target_holder.addView(_m3_switch_view(act, pal, now_vis))
+                                _update_counter()
+                            return _on_row_click
+
+                        row.setOnClickListener(OnClickListener(_make_toggle(fid, sw_holder)))
+                        r_lp = LinearLayout.LayoutParams(-1, -2)
+                        if idx < len(filters) - 1:
+                            r_lp.bottomMargin = dp(6)
+                        folders_card.addView(row, r_lp)
+
+                fc_lp = LinearLayout.LayoutParams(-1, -2)
+                fc_lp.bottomMargin = dp(12)
+                lay.addView(folders_card, fc_lp)
+
+                # ---- Card 2: Panel customization ----
+                style_card = LinearLayout(act)
+                style_card.setOrientation(LinearLayout.VERTICAL)
+                style_card.setBackground(_m3_shape(pal.surface_container_high, 20, 20, 0))
+                style_card.setElevation(0.0)
+                style_card.setPadding(dp(16), dp(14), dp(16), dp(14))
+
+                sc_hdr = TextView(act)
+                sc_hdr.setText("Кастомизация панели")
+                sc_hdr.setTextColor(pal.on_surface)
+                sc_hdr.setTextSize(16.0)
+                sc_hdr.setTypeface(AndroidUtilities.bold())
+                sc_hdr.setPadding(0, 0, 0, dp(10))
+                style_card.addView(sc_hdr)
+
+                preview_bar = LinearLayout(act)
+                preview_bar.setOrientation(LinearLayout.HORIZONTAL)
+                preview_bar.setGravity(Gravity.CENTER_VERTICAL)
+                preview_bar.setPadding(dp(14), dp(10), dp(14), dp(10))
+                for p_idx, p_label in enumerate(["Все чаты", "Личные", "Каналы"]):
+                    ptv = TextView(act)
+                    ptv.setText(p_label)
+                    ptv.setTextSize(13.0)
+                    ptv.setTypeface(AndroidUtilities.bold() if p_idx == 0 else None)
+                    ptv.setTextColor(pal.primary if p_idx == 0 else pal.on_surface_variant)
+                    p_lp = LinearLayout.LayoutParams(-2, -2)
+                    p_lp.rightMargin = dp(14)
+                    preview_bar.addView(ptv, p_lp)
+                pv_lp = LinearLayout.LayoutParams(-1, -2)
+                pv_lp.bottomMargin = dp(12)
+                style_card.addView(preview_bar, pv_lp)
+
+                rad_lbl = TextView(act)
+                rad_lbl.setText("Закругление углов (dp)")
+                rad_lbl.setTextColor(pal.on_surface_variant)
+                rad_lbl.setTextSize(13.0)
+                rad_lbl.setTypeface(AndroidUtilities.bold())
+                rad_lbl.setPadding(0, 0, 0, dp(6))
+                style_card.addView(rad_lbl)
+
+                cur_rad = str(self.get_setting("panel_corner_radius", "0") or "0")
+                input_radius = _m3_make_input(act, pal, "0 (например: 24)")
+                input_radius.setText(cur_rad)
+                ir_lp = LinearLayout.LayoutParams(-1, -2)
+                ir_lp.bottomMargin = dp(8)
+                style_card.addView(input_radius, ir_lp)
+
+                rad_chips_scroll = HorizontalScrollView(act)
+                rad_chips_scroll.setHorizontalScrollBarEnabled(False)
+                rad_chips_row = LinearLayout(act)
+                rad_chips_row.setOrientation(LinearLayout.HORIZONTAL)
+                rad_chips_scroll.addView(rad_chips_row)
+
+                col_lbl = TextView(act)
+                col_lbl.setText("Цвет панели (#RRGGBB или #RRGGBBAA)")
+                col_lbl.setTextColor(pal.on_surface_variant)
+                col_lbl.setTextSize(13.0)
+                col_lbl.setTypeface(AndroidUtilities.bold())
+                col_lbl.setPadding(0, dp(10), 0, dp(6))
+
+                cur_col = str(self.get_setting("panel_color", "") or "")
+                input_color = _m3_make_input(act, pal, "Пусто = стандартный")
+                input_color.setText(cur_col)
+
+                def _refresh_preview():
+                    try:
+                        r_val = max(0, min(48, int(str(input_radius.getText() or "0").strip() or "0")))
+                    except Exception:
+                        r_val = 0
+                    c_str = str(input_color.getText() or "").strip()
+                    c_val = _m3_parse_hex(c_str)
+                    if c_val is None:
+                        try:
+                            c_val = Theme.getColor(Theme.key_actionBarDefault)
+                        except Exception:
+                            c_val = pal.surface_container
+                    preview_bar.setBackground(_m3_shape(c_val, r_val, r_val, pal.outline_variant))
+
+                for r_preset in ("0", "12", "18", "24", "32"):
+                    chip = _m3_make_pill_button(
+                        act,
+                        f"{r_preset} dp",
+                        pal.surface_container,
+                        pal.on_surface,
+                        _m3_with_alpha(pal.on_surface, 0x1A),
+                        pal.outline_variant,
+                        12.5,
+                    )
+                    chip.setPadding(dp(12), 0, dp(12), 0)
+
+                    def _make_rad_click(val):
+                        def _on_c(v):
+                            _m3_haptic(v)
+                            input_radius.setText(val)
+                            _refresh_preview()
+                        return _on_c
+
+                    chip.setOnClickListener(OnClickListener(_make_rad_click(r_preset)))
+                    c_lp = LinearLayout.LayoutParams(-2, dp(32))
+                    c_lp.rightMargin = dp(6)
+                    rad_chips_row.addView(chip, c_lp)
+
+                style_card.addView(rad_chips_scroll, LinearLayout.LayoutParams(-1, -2))
+                style_card.addView(col_lbl)
+                ic_lp = LinearLayout.LayoutParams(-1, -2)
+                ic_lp.bottomMargin = dp(8)
+                style_card.addView(input_color, ic_lp)
+
+                col_chips_scroll = HorizontalScrollView(act)
+                col_chips_scroll.setHorizontalScrollBarEnabled(False)
+                col_chips_row = LinearLayout(act)
+                col_chips_row.setOrientation(LinearLayout.HORIZONTAL)
+                col_chips_scroll.addView(col_chips_row)
+
+                color_presets = [
+                    ("Стандарт", ""),
+                    ("Surface", _m3_color_to_hex(pal.surface_container)),
+                    ("Primary", _m3_color_to_hex(pal.primary_container)),
+                    ("Secondary", _m3_color_to_hex(pal.secondary_container)),
+                    ("Glass", _m3_color_to_hex(_m3_with_alpha(pal.surface_container_high, 0xCC), True)),
+                ]
+                for c_title, c_hex in color_presets:
+                    chip = _m3_make_pill_button(
+                        act,
+                        c_title,
+                        pal.surface_container,
+                        pal.on_surface,
+                        _m3_with_alpha(pal.on_surface, 0x1A),
+                        pal.outline_variant,
+                        12.5,
+                    )
+                    chip.setPadding(dp(12), 0, dp(12), 0)
+
+                    def _make_col_click(val):
+                        def _on_c(v):
+                            _m3_haptic(v)
+                            input_color.setText(val)
+                            _refresh_preview()
+                        return _on_c
+
+                    chip.setOnClickListener(OnClickListener(_make_col_click(c_hex)))
+                    c_lp = LinearLayout.LayoutParams(-2, dp(32))
+                    c_lp.rightMargin = dp(6)
+                    col_chips_row.addView(chip, c_lp)
+
+                style_card.addView(col_chips_scroll, LinearLayout.LayoutParams(-1, -2))
+                _refresh_preview()
+
+                sc_lp = LinearLayout.LayoutParams(-1, -2)
+                sc_lp.bottomMargin = dp(14)
+                lay.addView(style_card, sc_lp)
+
+                # ---- Footer Capsule Actions ----
+                btn_apply = _m3_make_pill_button(
+                    act,
+                    "Сохранить и применить",
+                    pal.primary,
+                    pal.on_primary,
+                    _m3_with_alpha(pal.on_primary, 0x33),
+                    0,
+                    15.0,
+                )
+
+                def _on_apply(v):
+                    _m3_haptic(v)
+                    new_rad = str(input_radius.getText() or "0").strip() or "0"
+                    new_col = str(input_color.getText() or "").strip()
+                    self.set_setting("panel_corner_radius", new_rad)
+                    self.set_setting("panel_color", new_col)
+                    self._notify_filters_changed()
+                    sheet.dismiss()
+                    try:
+                        BulletinHelper.show_success("Настройки панели применены")
+                    except Exception:
+                        pass
+
+                btn_apply.setOnClickListener(OnClickListener(_on_apply))
+                lp_ap = LinearLayout.LayoutParams(-1, dp(48))
+                lp_ap.bottomMargin = dp(8)
+                lay.addView(btn_apply, lp_ap)
+
+                bottom_row = LinearLayout(act)
+                bottom_row.setOrientation(LinearLayout.HORIZONTAL)
+
+                btn_reset = _m3_make_pill_button(
+                    act,
+                    "Сбросить стиль",
+                    pal.secondary_container,
+                    pal.on_secondary_container,
+                    _m3_with_alpha(pal.on_secondary_container, 0x22),
+                    0,
+                    14.0,
+                )
+
+                def _on_reset(v):
+                    _m3_haptic(v)
+                    input_radius.setText("0")
+                    input_color.setText("")
+                    self.set_setting("panel_corner_radius", "0")
+                    self.set_setting("panel_color", "")
+                    self._notify_filters_changed()
+                    _refresh_preview()
+
+                btn_reset.setOnClickListener(OnClickListener(_on_reset))
+                lp_rs = LinearLayout.LayoutParams(0, dp(44), 1.0)
+                lp_rs.rightMargin = dp(8)
+                bottom_row.addView(btn_reset, lp_rs)
+
+                btn_close = _m3_make_pill_button(
+                    act,
+                    "Закрыть",
+                    pal.surface_container_high,
+                    pal.on_surface,
+                    _m3_with_alpha(pal.on_surface, 0x1A),
+                    pal.outline_variant,
+                    14.0,
+                )
+                btn_close.setOnClickListener(OnClickListener(lambda v: (_m3_haptic(v), sheet.dismiss())))
+                bottom_row.addView(btn_close, LinearLayout.LayoutParams(0, dp(44), 1.0))
+                lay.addView(bottom_row, LinearLayout.LayoutParams(-1, -2))
+
+                sheet.setCustomView(scroll)
+                sheet.show()
+            except Exception:
+                pass
+
+        run_on_ui_thread(_show)
+
     def _inner_create_settings(self):
         items = []
 
         items.append(Header(text="Управление"))
+        items.append(Text(
+            text="Панель управления (M3)",
+            icon="msg_customize",
+            on_click=self._open_m3_manager_sheet,
+        ))
         items.append(Text(
             text="Настроить папки",
             icon="msg_folders",
